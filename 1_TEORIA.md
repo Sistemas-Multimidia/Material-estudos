@@ -501,3 +501,88 @@ O decodificador só começa num quadro I e precisa do SPS/PPS. Com GOP grande (2
 
 **22. Por que o L16 usa S16BE?**
 O payload L16 (RFC 3551) define amostras em ordem de rede, que é big endian.
+
+---
+
+## 7. Contas e exercícios de raciocínio (podem cair na parte escrita)
+
+### 7.1 Quantos pacotes, quanto cabeçalho
+
+Cada pacote RTP carrega **40 bytes de cabeçalho**: IP 20 + UDP 8 + RTP 12 (sem contar o cabeçalho Ethernet). Quanto menor o pacote, maior o peso relativo desse cabeçalho.
+
+**Exemplo 1: Opus a 64 kbps em quadros de 20 ms.**
+Pacotes por segundo: 1 s / 20 ms = **50 pacotes/s**.
+Payload por pacote: 64.000 bit/s × 0,020 s = 1.280 bits = **160 bytes**.
+Pacote inteiro: 160 + 40 = 200 bytes. Taxa na rede: 200 × 8 × 50 = **80 kbps**.
+Cabeçalhos: 40 × 8 × 50 = 16 kbps, ou seja, 40/200 = **20%** do que trafega é cabeçalho.
+
+**Exemplo 2: G.711 (64 kbps) com 20 ms por pacote.** Mesma conta: 160 bytes de áudio + 40 de cabeçalho, 50 pacotes/s, **80 kbps** na rede.
+
+**Exemplo 3: o L16 do projeto (44,1 kHz, 16 bits, estéreo).**
+Cada "quadro de amostras" (um valor por canal) tem 2 canais × 2 bytes = 4 bytes.
+O `rtpL16pay` usa MTU de 1.400 bytes, sobrando 1.400 - 12 = 1.388 bytes de payload: 1.388 / 4 = **347 amostras por canal**.
+Duração de um pacote: 347 / 44.100 ≈ **7,9 ms**. Pacotes por segundo: ≈ **127** (nos experimentos de vocês, ~250 a cada 2 s).
+Por isso cada `[LOSS]` do receptor dizia "duração 7 ms": cada pacote perdido é ~8 ms de som faltando.
+
+Trade-off do tamanho do pacote: pacote **grande** gasta menos com cabeçalho, mas demora mais para encher (mais latência) e cada perda leva mais som junto. Pacote **pequeno** tem menos latência e perdas menores, mas mais cabeçalho e mais pacotes por segundo.
+
+### 7.2 Quanto anda o timestamp RTP
+
+O timestamp conta no **clock-rate** do fluxo:
+
+- L16 do projeto (clock-rate 44.100): aumenta **347** a cada pacote (o número de amostras do pacote).
+- Opus (clock-rate 48.000) com 20 ms: aumenta 48.000 × 0,02 = **960** por pacote.
+- Vídeo (clock-rate 90.000) a 25 fps: aumenta 90.000 / 25 = **3.600** por quadro. Todos os pacotes de um mesmo quadro têm o mesmo timestamp; só o número de sequência muda.
+
+### 7.3 Exercício de jitter buffer na linha do tempo
+
+O transmissor envia 5 pacotes, um a cada 20 ms (instantes 0, 20, 40, 60 e 80 ms). Eles chegam em:
+
+```
+Pacote  |Enviado  |Chegou  |Atraso
+        |         |        |
+P0      |0        |30      |30
+P1      |20       |70      |50
+P2      |40       |65      |25
+P3      |60       |95      |35
+P4      |80       |160     |80
+```
+
+Atrasos diferentes (de 25 a 80 ms) = **jitter**. O P2 chega **antes** do P1 = chegada **fora de ordem**.
+
+**Buffer de 50 ms.** O P0 chega em 30 e só toca em 30 + 50 = **80 ms**. Os seguintes tocam a cada 20 ms: P1 em 100, P2 em 120, P3 em 140, P4 em 160.
+Todos chegam até o seu horário (o P4 chega exatamente em 160). O P2 chegou antes do P1, mas o buffer reordena pelo número de sequência. **Nenhum descarte**, ao custo de 50 ms a mais de atraso.
+
+**Buffer de 20 ms.** P0 toca em 50, depois P1 em 70, P2 em 90, P3 em 110, P4 em 130.
+O P4 chega em 160, depois do seu horário (130): é **descartado por atraso**. Para quem ouve, é igual a um pacote perdido.
+
+Conclusão: o buffer precisa ser maior que a variação de atraso que a rede produz. Aqui, para não perder nada, o buffer precisa ser de pelo menos 50 ms.
+
+### 7.4 Por que áudio e vídeo vão em portas diferentes, e a sincronia labial
+
+No RTP, cada **sessão** carrega um tipo de mídia, com sua própria sequência, seu próprio timestamp e seu próprio clock-rate (48.000 no áudio, 90.000 no vídeo). Por isso áudio e vídeo vão em portas (sessões) separadas, cada um com seu jitter buffer.
+
+Os timestamps dos dois fluxos não têm relação entre si (cada um começa num número aleatório). Para tocar áudio e vídeo **sincronizados** (lip sync) é preciso o **RTCP**: os relatórios do transmissor (Sender Report) ligam o timestamp RTP de cada fluxo a uma hora real comum (NTP). No GStreamer quem faz isso é o `rtpbin`. Com dois `udpsrc` soltos, como nos exemplos, cada fluxo toca no seu ritmo e pode haver defasagem.
+
+### 7.5 Unicast, multicast e broadcast
+
+- **Unicast**: um emissor para um receptor (uma cópia do fluxo por espectador). Ex.: Netflix, o transmissor de vocês com IP de destino.
+- **Multicast**: um emissor para um **grupo** de receptores interessados; a rede copia os pacotes só onde precisa (endereços 224.0.0.0 a 239.255.255.255). Ideal para streaming ao vivo e IPTV. No GStreamer, basta usar um endereço multicast no `udpsink host=` e no `udpsrc address=`.
+- **Broadcast**: para todos da rede local.
+
+### 7.6 "Ache o erro": pipelines com defeito
+
+**a)** Receptor: `udpsrc port=5000 ! rtpL16depay ! autoaudiosink`
+Faltam três coisas: os **caps** no `udpsrc` (UDP não diz o formato; sem eles dá erro de negociação), o **`rtpjitterbuffer`** (sem ele qualquer jitter vira estalo) e **`audioconvert ! audioresample`** antes do sink (a placa de som pode não aceitar S16BE a 44,1 kHz).
+
+**b)** Transmissor de webcam: `v4l2src ! x264enc ! rtph264pay ! udpsink host=... port=...`
+Falta **`videoconvert`** (a câmera entrega YUY2 ou MJPEG e o x264 quer I420). Sem **`tune=zerolatency`** o x264 acumula centenas de ms de atraso. Sem **`config-interval=-1`** no `rtph264pay`, quem entra depois não recebe SPS/PPS e não decodifica.
+
+**c)** `audiotestsrc ! rtpL16pay ! udpsink ...` com o receptor esperando `clock-rate=44100, channels=2`
+Sem capsfilter, o payloader aceita o que a fonte oferecer. O `audiotestsrc` sai por padrão em **mono** (testei: 44.100 Hz, 1 canal), então o transmissor manda `channels=1` e o receptor, configurado para 2 canais, interpreta os dados errado (som distorcido, na velocidade errada). Com microfone seria pior, porque ele costuma gravar a 48 kHz. Falta `audioconvert ! audioresample ! capsfilter(S16BE, 44100, 2 canais)`, que é exatamente o que o `transmissor.c` tem. Os caps dos dois lados precisam ser iguais.
+
+**d)** `filesrc location=video.mp4 ! avdec_h264 ! autovideosink`
+O MP4 é um **contêiner**: falta o demux (`qtdemux`) e o `h264parse` antes do decodificador, e o `videoconvert` antes do sink.
+
+**e)** Programa que usa `tee` para tocar e gravar e trava logo no começo.
+Falta um **`queue`** em cada saída do `tee`. Sem fila, os ramos ficam na mesma thread e um bloqueia o outro.

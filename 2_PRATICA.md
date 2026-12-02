@@ -2,11 +2,15 @@
 
 Na prova você só poderá consultar os repositórios GitHub com o código das aulas. Então a estratégia é: **saber onde está cada coisa no código que vocês já têm** e **saber o que mudar** para cada pedido. Este guia é para estudar agora; ele não pode ser consultado na prova.
 
-Repositórios de vocês que provavelmente estarão liberados:
+Repositórios com o código das aulas (organização Sistemas-Multimidia), em ordem de evolução:
 
-- `conan0028/streaming_with_gstreamer`: `transmissor.c`, `receptor.c` (áudio RTP/UDP com jitterbuffer e diagnóstico), `pipelines.c` + `servidor.c`/`cliente.c` (vídeo H.264 MPEG-TS/UDP com GTK).
+- `atividade-pipeline-gstreamer`: primeira pipeline em C (`uridecodebin`, `videoconvert`, `videobalance`, `autovideosink`, com `pad-added`).
+- `atividade-mpeg4-pcm-gstreamer`: `pipeline_atividade2_a.c` e `_b.c`, com dois ramos (vídeo e áudio PCM com `capsfilter`).
+- `atividade-gstreamer-processing`: sketch `Parte_V.pde` (microfone, forma de onda, intensidade).
+- `atividade-streaming-audio-gstreamer`: `transmissor.c` e `receptor.c` (áudio L16 RTP/UDP, jitterbuffer, `[LOSS]`, `[DROP]`, `[STATS]`).
+- `atividade-streaming-entre-dispositivos`: o mesmo código, usado entre duas máquinas.
+- `atividade-final-analise-gstreamer`: `pipelines.c`, `servidor.c` e `cliente.c` (vídeo H.264 MPEG-TS/UDP com interface GTK 3).
 - `conan0028/cmp1103-aed-edustream`: o AED (C++, SRT/RTSP, MediaMTX).
-- Os códigos da atividade anterior (`main.c`, `pipeline_atividade2_a.c`, `pipeline_atividade2_b.c`): player de arquivo com `uridecodebin`, ramo de vídeo com `videobalance` e ramo de áudio PCM com `capsfilter`.
 
 Confirme hoje que você consegue abrir esses repositórios no navegador logado na sua conta.
 
@@ -20,6 +24,8 @@ Já verifiquei na sua máquina:
 - Todos os plugins usados abaixo existem: x264enc, avdec_h264, rtph264pay/depay, opusenc/dec, rtpopuspay/depay, rtpL16pay, rtpjitterbuffer, wavenc, level, tee, volume, mpegtsmux, tsdemux, fpsdisplaysink.
 - GitHub CLI logado na conta **EliasGsN**; git configurado com nome e e-mail.
 - **Processing 4.5.8** instalado em `~/processing-4.5.8` (menu de aplicativos: "Processing 4.5.8", ou `~/processing-4.5.8/Processing/bin/Processing`). Biblioteca **Sound 2.4.0** instalada em `~/sketchbook/libraries/sound`. O sketch `Parte_V.pde` do seu grupo (`AudioIn`, `Waveform`, `Amplitude`) foi copiado para `~/sketchbook/Parte_V`, compilou e rodou sem erro.
+
+- **VS Code** 1.146 com as extensões C/C++ e CMake, nenhuma de IA. Mas o VS Code traz IA embutida (chat e sugestões do Copilot): **antes da prova**, em Configurações (Ctrl+,), procure `chat.disableAIFeatures` e marque. A prova proíbe assistentes de IA na IDE.
 
 Testes rápidos para rodar no terminal:
 
@@ -378,6 +384,145 @@ fpsdisplaysink    |text-overlay=TRUE              |mostra FPS
 
 O `transmissor.c` já aceita arquivo (`./transmissor 127.0.0.1 5000 /caminho/video.mp4`). Se pedirem só arquivo de áudio local, `filesrc location=x.wav ! wavparse ! audioconvert ! ...` ou `uridecodebin uri=file:///...` com `pad-added`. A URI precisa ser absoluta: `gst_filename_to_uri (caminho, NULL)`.
 
+### Receita 11: controlar a aplicação pelo teclado sem parar a mídia
+
+Pedido típico: "o usuário deve poder mudar o volume / a latência / o padrão / a taxa durante a execução". Pronto e testado em `exemplos/receptor_teclado.c` (receptor L16 compatível com o `transmissor.c` da aula, com `+`, `-`, `m`, `l 500`, `s`, `q`).
+
+O truque é ler o teclado **dentro do GMainLoop**, sem `scanf` (que travaria o loop):
+
+```c
+static gboolean ler_teclado (GIOChannel *canal, GIOCondition cond, gpointer user_data) {
+  Dados *d = user_data;
+  gchar *linha = NULL;
+  if (g_io_channel_read_line (canal, &linha, NULL, NULL, NULL) != G_IO_STATUS_NORMAL) {
+    g_main_loop_quit (d->loop);
+    return G_SOURCE_REMOVE;
+  }
+  g_strstrip (linha);
+  if (g_strcmp0 (linha, "m") == 0) { /* g_object_set (...) */ }
+  else if (g_strcmp0 (linha, "q") == 0) g_main_loop_quit (d->loop);
+  g_free (linha);
+  return G_SOURCE_CONTINUE;
+}
+...
+GIOChannel *teclado = g_io_channel_unix_new (0);          /* 0 = stdin */
+g_io_add_watch (teclado, G_IO_IN | G_IO_HUP, ler_teclado, &d);
+```
+
+Para mudar algo com a pipeline rodando é só `g_object_set` no elemento (guarde o ponteiro dele na struct). Propriedades que testei e que mudam em PLAYING:
+
+```
+Elemento         |Propriedade        |Exemplo
+                 |                   |
+volume           |volume, mute       |g_object_set (vol, "volume", 1.5, NULL)
+rtpjitterbuffer  |latency            |g_object_set (jb, "latency", 500, NULL)
+x264enc          |bitrate (kbit/s)   |g_object_set (enc, "bitrate", 1000, NULL)
+videotestsrc     |pattern            |gst_util_set_object_arg (G_OBJECT (src), "pattern", "smpte")
+videobalance     |saturation         |g_object_set (bal, "saturation", 0.0, NULL)
+textoverlay      |text               |g_object_set (txt, "text", "oi", NULL)
+identity         |drop-probability   |g_object_set (id, "drop-probability", 0.1, NULL)
+```
+
+Para ler um valor atual (ex.: aumentar o volume em 0.1): `g_object_get (vol, "volume", &v, NULL);` com `gdouble v`. Use `CLAMP (v, 0.0, 2.0)` para limitar.
+
+### Receita 12: texto sobre o vídeo e taxa medida (OSD)
+
+Pronto e testado em `exemplos/receptor_video_osd.c`: receptor H.264/RTP com `textoverlay` antes do sink, atualizado a cada 1 s com pacotes/s, kbit/s, perdas (%) e jitter.
+
+- **Texto no vídeo**: `... ! videoconvert ! textoverlay ! autovideosink` e `g_object_set (overlay, "text", texto, NULL)` dentro de um `g_timeout_add_seconds`. Posição: `valignment=top`, `halignment=left`.
+- **Medir a taxa real**: um **pad probe** de buffer conta os bytes que passam por um pad. Em 1 s, `bytes × 8 / 1000` = kbit/s.
+
+```c
+static GstPadProbeReturn contar (GstPad *pad, GstPadProbeInfo *info, gpointer user_data) {
+  Dados *d = user_data;
+  d->bytes += gst_buffer_get_size (GST_PAD_PROBE_INFO_BUFFER (info));
+  d->pacotes++;
+  return GST_PAD_PROBE_OK;
+}
+...
+GstPad *pad = gst_element_get_static_pad (udpsrc, "src");   /* no transmissor: src do payloader */
+gst_pad_add_probe (pad, GST_PAD_PROBE_TYPE_BUFFER, contar, &d, NULL);
+gst_object_unref (pad);
+```
+
+No timer, depois de imprimir, zere `d->bytes` e `d->pacotes`. Para relógio no vídeo do transmissor: `clockoverlay` depois do `videoconvert`.
+
+### Receita 13: simular perda de pacotes sem sudo
+
+Se no laboratório não houver `sudo` para o `tc netem`, coloque um `identity` antes do `udpsink` do transmissor:
+
+```bash
+... ! rtph264pay config-interval=-1 pt=96 ! identity drop-probability=0.05 ! udpsink host=127.0.0.1 port=5002
+```
+
+Em C: `identity` criado com `gst_element_factory_make` e `g_object_set (id, "drop-probability", 0.05, NULL)` (é double). Cada pacote tem 5% de chance de ser jogado fora. Testei com o `receptor_video_osd`: apareceram perdas de 2 a 3% no `num-lost` (o jitterbuffer só conta a perda quando o prazo daquele pacote vence, então o número fica um pouco abaixo e vai subindo). Também existe `identity drop-buffer-flags` e `sleep-time` (atraso), mas o `drop-probability` basta.
+
+### Receita 14: gravar o que chega sem recodificar
+
+Gravar o **fluxo comprimido** como chegou (sem decodificar e codificar de novo) economiza CPU e não perde qualidade. Divida depois do depayloader:
+
+Opus em Ogg (testado):
+
+```bash
+gst-launch-1.0 -e udpsrc port=5000 caps="application/x-rtp,media=audio,clock-rate=48000,encoding-name=OPUS,payload=96" ! rtpjitterbuffer latency=200 ! rtpopusdepay ! opusparse ! tee name=t t. ! queue ! opusdec ! audioconvert ! autoaudiosink t. ! queue ! oggmux ! filesink location=gravacao.ogg
+```
+
+**Pegadinha testada:** sem o `opusparse` depois do `rtpopusdepay`, o `oggmux` grava só o cabeçalho (o arquivo ficou com 281 bytes e não abria). Com ele, o arquivo abriu com a duração certa.
+
+H.264 recebido em MKV (testado): `rtph264depay ! h264parse ! tee ...  t. ! queue ! matroskamux ! filesink location=video.mkv`. O MKV é mais tolerante que o MP4 se o programa fechar de repente; o MP4 (`mp4mux`) só fica válido se receber EOS.
+
+Em C, como na receita 8: Ctrl+C manda `gst_event_new_eos ()` e o programa só sai quando o EOS chegar no bus. Para "gravar por N segundos": `g_timeout_add_seconds (N, mandar_eos, &d)`.
+
+### Receita 15: ligação dinâmica (pad-added) para qualquer demux ou decodebin
+
+Sempre que a fonte for `uridecodebin`, `decodebin`, `tsdemux` ou `qtdemux`, o pad de saída só existe depois que o arquivo é aberto. Molde (o mesmo do `main.c` e do `pipelines.c`):
+
+```c
+static void pad_added_handler (GstElement *src, GstPad *novo_pad, gpointer user_data) {
+  GstElement *destino = GST_ELEMENT (user_data);            /* ex.: o videoconvert */
+  GstPad *sink_pad = gst_element_get_static_pad (destino, "sink");
+  GstCaps *caps = gst_pad_get_current_caps (novo_pad);
+  if (!caps) caps = gst_pad_query_caps (novo_pad, NULL);
+  const gchar *tipo = gst_structure_get_name (gst_caps_get_structure (caps, 0));
+
+  if (g_str_has_prefix (tipo, "video/x-raw") && !gst_pad_is_linked (sink_pad)) {
+    if (GST_PAD_LINK_FAILED (gst_pad_link (novo_pad, sink_pad)))
+      g_printerr ("Falha ao ligar %s\n", tipo);
+  }
+  gst_caps_unref (caps);
+  gst_object_unref (sink_pad);
+}
+...
+gst_element_link_many (conv, filtro, sink, NULL);           /* liga o resto normalmente */
+g_signal_connect (fonte, "pad-added", G_CALLBACK (pad_added_handler), conv);
+```
+
+Tipos que aparecem: `video/x-raw` e `audio/x-raw` (depois do `uridecodebin`, já decodificado), `video/x-h264` e `audio/mpeg` (depois de um demux, ainda comprimido).
+
+### Receita 16: interface gráfica (GTK 3)
+
+Se pedirem janela com botões, consulte `servidor.c`/`cliente.c` da atividade final. A ideia em 4 passos: `gtk_init`; criar janela, `GtkBox`, `GtkEntry`/`GtkSpinButton` e `GtkButton`; `g_signal_connect (botao, "clicked", G_CALLBACK (iniciar), &dados)`; na função `iniciar` ler os campos (`gtk_entry_get_text`, `gtk_spin_button_get_value_as_int`), montar a pipeline e dar PLAYING; no botão parar, `GST_STATE_NULL` e `gst_object_unref`. O `gtk_main ()` faz o papel do `g_main_loop_run`, então o `gst_bus_add_watch` funciona igual. Compilar com `$(pkg-config --cflags --libs gtk+-3.0 gstreamer-1.0)` (GTK 3.24 instalado).
+
+### Quando o enunciado pedir..., use...
+
+```
+Pedido                                   |Elemento/recurso
+                                         |
+mudar taxa, canais, formato do áudio     |audioconvert + audioresample + capsfilter
+mudar resolução / FPS                    |videoscale / videorate + capsfilter
+preto e branco, brilho, contraste        |videobalance
+comprimir áudio / vídeo                  |opusenc / x264enc (e o pay/depay certo)
+mandar pela rede                         |rtp...pay + udpsink / udpsrc + caps + rtpjitterbuffer
+tocar e gravar ao mesmo tempo            |tee + queue em cada ramo + EOS no fim
+medir volume                             |level (mensagem no bus)
+mostrar estatísticas                     |g_object_get (jb, "stats") + g_timeout_add_seconds
+medir taxa / contar pacotes              |pad probe de buffer
+texto ou relógio no vídeo                |textoverlay / clockoverlay
+controle durante a execução              |GIOChannel no stdin + g_object_set
+simular perda                            |identity drop-probability ou tc netem
+mostrar FPS                              |fpsdisplaysink
+```
+
 ---
 
 ## 4. Erros comuns e como resolver
@@ -393,6 +538,9 @@ O `transmissor.c` já aceita arquivo (`./transmissor 127.0.0.1 5000 /caminho/vid
 | Pad dinâmico não liga | Esqueceu `g_signal_connect (src, "pad-added", ...)` ou tentou ligar a fonte com `gst_element_link` antes do pad existir. |
 | `undefined reference to gst_...` | Faltou `$(pkg-config --cflags --libs gstreamer-1.0)` no fim do `gcc`. |
 | WAV gravado não abre | Saiu sem EOS (receita 8). |
+| Arquivo .ogg com poucos bytes | Faltou `opusparse` depois do `rtpopusdepay` (receita 14). |
+| Programa com `tee` trava no início | Falta `queue` em cada saída do `tee`. |
+| `scanf`/`getchar` trava o vídeo | Leitura bloqueante fora do loop. Use `GIOChannel` (receita 11). |
 
 Depuração rápida: `GST_DEBUG=3 ./programa` mostra avisos; `GST_DEBUG=4` mostra tudo. `gst-launch-1.0 -v` mostra caps negociados.
 
@@ -432,3 +580,6 @@ Coloque um `README.md` curto: o que o programa faz, a pipeline em texto, como co
 4. Fazer a receita 2 (Opus) sozinho, sem olhar, modificando uma cópia do `transmissor.c`/`receptor.c`.
 5. Compilar e rodar `exemplos/transmissor_av.c` e `exemplos/receptor_av.c`, lendo os comentários.
 6. Ler as receitas 7 e 8 e rodar `exemplos/nivel_e_gravacao.c`, que junta as duas (medidor de nível + gravação em WAV com tee, testado).
+7. Rodar `exemplos/receptor_teclado.c` com o `transmissor` da aula e testar os comandos (receita 11).
+8. Rodar `exemplos/receptor_video_osd.c` com o transmissor de vídeo da receita 3, com e sem `identity drop-probability=0.05` (receitas 12 e 13).
+9. Na teoria, fazer as contas da seção 7 (pacotes, cabeçalho, timestamp e o exercício do jitter buffer) sem olhar a resposta.
